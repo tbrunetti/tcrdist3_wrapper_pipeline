@@ -3,15 +3,18 @@ import pwseqdist as pw
 from tcrdist.repertoire import TCRrep
 from tcrdist.rep_diff import neighborhood_diff
 from tcrdist.rep_diff import hcluster_diff, member_summ
+from tcrdist.adpt_funcs import get_centroid_seq
 from hierdiff import plot_hclust_props
+from palmotif import compute_pal_motif, svg_logo
 import argparse
 import pathlib
 import pandas
 import multiprocessing
 import typing
 import numpy as np
-import pandas
 import dill # extension of pickle, but also allows you to save interpretor sessions if needed
+import ast # evaluate bracketed lists as lists in case they accidentally are saved as strings when saving pandas df to csv
+import math
 
 # depending on pandas version this will fix version errors with series using .iteritems methos vs .items method
 if not hasattr(pandas.Series, "iteritems"):
@@ -340,8 +343,8 @@ def differential_neighbors(clones_df:pandas.DataFrame, distance_mtx:numpy.ndarra
                 test_method = test_method,
                 knn_radius=radius)
 
-        nn_unique.to_csv(f"{save_prefix}_radii_{radius}_{test_method}_by_unique_clonotypes.csv", index = False)
-        nn_abundance.to_csv(f"{save_prefix}_radii_{radius}_{test_method}_by_cell_abundance.csv", index = False)
+        nn_unique.to_csv(f"{save_prefix}_neighDiff_radii_{radius}_{test_method}_by_unique_clonotypes.csv", index = False)
+        nn_abundance.to_csv(f"{save_prefix}_neighDiff_radii_{radius}_{test_method}_by_cell_abundance.csv", index = False)
 
 
 def hierarchical_clustering(clones_df:pandas.DataFrame, distance_mtx:numpy.ndarray, test_method:str, save_prefix:pathlib.Path) -> None:
@@ -410,24 +413,156 @@ def hierarchical_clustering(clones_df:pandas.DataFrame, distance_mtx:numpy.ndarr
     # save csv file matching the html hierarchical cluster html
     res_detailed.to_csv(f'{save_prefix}_hierClust_diff_by_cell_abundance_per_clonotype.csv', index = False)
 
+
+
+
+'''
+each neighbor_i listed in res_detailed is equivalent to a single clonotype (same V-J + CDR3) that matches the clones_df dataframe
+however, each clonotype might have muliple TCRS (i.e. cell abundances or clonal expansions) The total number of CDR3 sequences
+that are pulled out does not equal to occurence, it is equal to unique clonotypes ROWS; if you
+have 2 CDR3 seqs that are identical, even in V-J usage, but listed twice in your input data b/c it occurred in low once and high once
+it will appear twice in this seqs CDR3 list
+
+
+when useing hierarchial clustering "cid" is the column to use, set to value you want logo to be generated for
+when using diff_neighbors "index" is the column to use, set value you want logo to be generated for
+
+
+# amino acid color interpretation on logo plots from looking at palmotif's source code
+# From Crooks2004c-Proteins-SeqStr.pdf
+hydrophobicity = aa_grouping([
+    color_group( "RKDENQ",   "blue", "hydrophilic"),
+    color_group( "SGHTAP",   "green", "neutral"  ),
+    color_group( "YVMCLFIW", "black",  "hydrophobic") ])
+
+# from makelogo
+chemistry = aa_grouping([
+  color_group( "GSTYC",  "green",   "polar"),
+  color_group( "NQ",      "purple", "neutral"),
+  color_group( "KRH",     "blue",   "basic"),
+  color_group( "DE",      "red",    "acidic"),
+  color_group("PAWFLIMV", "black",  "hydrophobic") ])
+
+charge = aa_grouping([
+    color_group("KRH", "blue", "Positive" ),
+    color_group( "DE", "red", "Negative") ])
+
+'''
+def motif_analysis(clones_df:pandas.DataFrame, res_detailed:pandas.DataFrame, chain:str, clusters_to_analyze:list, analysis_type:str) -> None:
+
+    # function to generate summary statistics for the cluster/index of the logo plot
+    # being generated
+    def generate_logo_summary(cluster_df) -> pandas.DataFrame:
+
+        # Define clonotype identity
+        clonotype_cols = [f"v_{chain}_gene", f"j_{chain}_gene", f"cdr3_{chain}_aa"]
+
+        # Sum cell counts for each clonotype within each subject
+        clonotype_summary = (cluster_df.groupby(clonotype_cols + ["subject"])["count"]
+                .sum()
+                .unstack("subject", fill_value=0)
+                .reset_index()
+        )
+
+        clonotype_summary.columns.name = None # drop the groupby unstack leftover name
+
+        # Identify subject columns dynamically
+        subject_cols = [col for col in clonotype_summary.columns if col not in clonotype_cols]
+
+        # Total cells across all subjects
+        clonotype_summary["total_cells"] = (clonotype_summary[subject_cols].sum(axis=1))
+
+
+        # Sort by total cell abundance
+        clonotype_summary = clonotype_summary.sort_values("total_cells", ascending=False).reset_index(drop = True)
+        print(clonotype_summary)
+        return clonotype_summary
+
+
+    # read in csv file as pandas df
+    res_detailed = pandas.read_csv(res_detailed)
+
+    # used to extract correct alpha and/or beta column
+    if chain == "alpha":
+        chain = "a"
+    elif chain == "beta":
+        chain = "b"
+
+    for clust_id in clusters_to_analyze:
+        # hierarchical results or diff neighbor results
+        if analysis_type == "hierarchical":
+            cluster = res_detailed.loc[res_detailed["cid"] == clust_id].iloc[0] # .iloc[0] squash it down
+            html_components = [f"<h1>Hierarchical Cluster -- dynamic radii: cid {clust_id}</h1>"] # html title
+            html_file = pathlib.Path(f"hierarchical_cluster_cid_{clust_id}_motifs.html") # html file name
+        elif analysis_type == "diff_neighbors":
+            cluster = res_detailed.loc[res_detailed["index"] == clust_id].iloc[0] # .iloc[0] squash it down
+            html_components = [f"<h1>Differential Neighborhood -- fixed radii: index {clust_id}</h1>"] # html title
+            html_file = pathlib.Path(f"diff_neighbors_index_{clust_id}_motifs.html") # html file name
+
+        cluster_df = clones_df.iloc[ast.literal_eval(cluster["neighbors_i"])] # get all linked nieghbors; neighbors are a unique row in the clones_df (unique clonotype per subject)
+
+        #TODO: auto when to use alpha vs beta colname
+        list_cdr3_seqs = cluster_df[f"cdr3_{chain}_aa"].to_list()
+
+        # based on the sum of the minimum hamming distances between all pairwise CDR3 sequences in list_cdr3_seqs
+        centroid, *_ = get_centroid_seq(df = cluster_df)
+        assert len(centroid) == 1 # should confirm only a single centroid has been identified
+        motif, stats = compute_pal_motif(seqs = list_cdr3_seqs, centroid = centroid.iloc[0], refs = None)
+
+        min_y = math.floor(np.min(motif)) - 0.25 # I did this so the concesnsus sequence at the bottom doesn't overlap with the logo and x-axis line
+        max_y = math.ceil(np.max(motif))
+
+        color_schemes = ["hydrophobicity", "charge", "chemistry"]
+        for scheme in color_schemes:
+            svg = svg_logo(motif, color_scheme = scheme, yrange = (min_y, max_y),svg_width = "300px", svg_height = "300px", return_str = True)
+            html_components.append(f"<h2>{scheme.capitalize()}</h2>") # add title to each logo plot based on color scheme name
+            html_components.append(svg)
+
+        # provide summary statistics for this logo plot
+        summary_stats = generate_logo_summary(cluster_df = cluster_df)
+
+        # add summary stats table to the html components, including a title
+        html_components.append("<h2>Clonotype Summary</h2>")
+        table = (summary_stats.style.hide(axis="index").set_properties(**{"font-size": "16px", "padding": "10px", "text-align": "left"}).to_html())
+        html_components.append(f'<div style="max-height:500px; overflow:auto; width:100%;">{table}</div>') # embed table into html
+
+        html_file.write_text("\n".join(html_components), encoding = "utf-8") #write all html_components in order of appending to html file and save
+
+
+
 ######################################################################
 ############################ DEFINE PARSER ###########################
 ######################################################################
 parser = argparse.ArgumentParser(description="TCRdist3 workflow")
-parser.add_argument("--inputCSV", required = True, help = "path to csv file that is formatted to minimum standards for TCRdist3 input csv", type = pathlib.Path)
 #parser.add_argument("--countCol", default = "count", help = "The total number of occurences of the clonotype for the sample. Note, this mostly matters when comparing neighborhoods, does not affect distance calculations; if you set the count to all 1, each clonotypes will be treated equally in terms of comparing abundances in neighborhoods downstream.", type = str)
-parser.add_argument("--chain", required = True, choices = ['alpha', 'beta', 'paired_ab'], help = "chains to base clustering upon or paired_ab if want both together")
-parser.add_argument("--db_file", required = True, help = "TCRdist supplied or generated yourself from TCRdist helper script of database file that contains the database you want to use for alignment. Must end in .tsv for tab-delimited database files or .csv for comma-separated database files.", type = pathlib.Path)
-parser.add_argument("--organism", required = True, help = "organism to use - this filters out the TCRdist database file to only the orgnaism listed in the file.", choices = ["human", "mouse"])
-parser.add_argument("--cores", default = 1, type = int, help = "Number of CPU cores to use for parallel computing")
-parser.add_argument("--save_file", required = True, type = pathlib.Path, help = "name to save TCRdist output - no suffix required, just prefix name, suffix of file types will automatically be appended.")
-parser.add_argument("--test_radii", default = [8,12,16,20,24,32,36,40,48,50,60,65,75], type = int, nargs="+", help = "a list of radii distances to test to determine cluster membership. 8-16 = highly conserved, closely related TCRs 1-3 aa changes; 20-26 = intermediate sequence similarity; 40-50 = broad TCR neighborhoods, 60-75=permissive neighborhods, but still explored in tcrdist3 docs")
-parser.add_argument("--test_method", default = "fishers", choices = ["fishers", "chi2", "chm"], help = "the statistical test to use when comparing differential neighbors for clonotypes.  fishers = Fishers exact test, chi2 = Chi-squared, chm = Cochran-Mantel-Haenszel test")
+
+# Initialize the subparsers container
+subparsers = parser.add_subparsers(dest="command", required=True, help="Available subcommands")
+analysis_parser = subparsers.add_parser("analyze", help="Analyze VDJ data and clustering")
+analysis_parser.add_argument("--inputCSV", required = True, help = "[analyze mode] = path to csv file that is formatted to minimum standards for TCRdist3 input csv", type = pathlib.Path)
+analysis_parser.add_argument("--chain", required = True, choices = ['alpha', 'beta', 'paired_ab'], help = "chains to base clustering upon or paired_ab if want both together")
+analysis_parser.add_argument("--db_file", required = True, help = "TCRdist supplied or generated yourself from TCRdist helper script of database file that contains the database you want to use for alignment. Must end in .tsv for tab-delimited database files or .csv for comma-separated database files.", type = pathlib.Path)
+analysis_parser.add_argument("--organism", required = True, help = "organism to use - this filters out the TCRdist database file to only the orgnaism listed in the file.", choices = ["human", "mouse"])
+analysis_parser.add_argument("--cores", default = 1, type = int, help = "Number of CPU cores to use for parallel computing")
+analysis_parser.add_argument("--save_file", required = True, type = pathlib.Path, help = "name to save TCRdist output - no suffix required, just prefix name, suffix of file types will automatically be appended.")
+analysis_parser.add_argument("--test_radii", default = [8,12,16,20,24,32,36,40,48,50,60,65,75], type = int, nargs="+", help = "a list of radii distances to test to determine cluster membership. 8-16 = highly conserved, closely related TCRs 1-3 aa changes; 20-26 = intermediate sequence similarity; 40-50 = broad TCR neighborhoods, 60-75=permissive neighborhods, but still explored in tcrdist3 docs")
+analysis_parser.add_argument("--test_method", default = "fishers", choices = ["fishers", "chi2", "chm"], help = "the statistical test to use when comparing differential neighbors for clonotypes.  fishers = Fishers exact test, chi2 = Chi-squared, chm = Cochran-Mantel-Haenszel test")
+analysis_parser.add_argument("--hierarchical", action = "store_true", help = "Setting this flag will generate clusters based on hierarchical clustering and dynamic radii")
+analysis_parser.add_argument("--diff_neighbors", action = "store_true", help = "Setting this flag with only report neighbors and cluster based on fixed radii")
+
+motif_parser = subparsers.add_parser("summarize", help = "Visualize results after analyzing VDJ data")
+motif_parser.add_argument("--inputCSV", required = True, help = "[summarize mode] = csv file that contains the hierDiff or neighDiff results", type = pathlib.Path)
+motif_parser.add_argument("--chain", required = True, choices = ['alpha', 'beta', 'paired_ab'], help = "chains to base clustering upon or paired_ab if want both together")
+motif_parser.add_argument("--tcrdist_obj", required = True, type = pathlib.Path, help = "A dill file that has the saved results of the tcrdist object.")
+motif_parser.add_argument("--cluster_ids", required = True, type = int, nargs = "+", help = "a list of cid (hierarchical) or index (diff neighbors) that you want motif visuals and summary stats generated.")
+motif_parser.add_argument("--type", choices = ["hierarchical", "diff_neighbors"], required = True, help = "whether the input csv file is generated using the --hierarchical flag or the --diff_neighbors flag.")
+
 args = parser.parse_args()
 
 # pre-flight checks
 assert args.inputCSV.is_file(), f"File not found: {args.inputCSV}"  # confirm file exists and is file and not a folder
-assert args.db_file.is_file(), f"File not found: {args.db_file}" # confirm file exists and is file and not a folder
+if args.command == "analyze":
+    assert args.db_file.is_file(), f"File not found: {args.db_file}" # confirm file exists and is file and not a folder
 
 ######################################################################
 ############################ RUN TCRDIST3 ############################
@@ -441,69 +576,76 @@ elif str(args.inputCSV).lower().endswith(".tsv"):
 else:
     sys.exit("Input file does not end in .csv or .tsv.  Please rename file and be sure to convert file to either a csv or tsv.")
 
-# generate parameters dict based on chain selection
-dist1, dist2 = generate_distance_metrics_dict(chain = args.chain)
-weight1, weight2 = generate_weights_dict(chain = args.chain)
-tuning1, tuning2 = generate_metrics_tuning_params_dict(chain = args.chain)
 
-# create TCRdist object
-tcrdist_obj = TCRrep(
-    cell_df=input_seqs_df,
-    organism=args.organism,
-    chains= ['alpha', 'beta'] if args.chain == 'paired_ab' else [args.chain],
-    db_file=args.db_file,
-    use_defaults=False,
-    compute_distances=False,
-    cpus = args.cores
-)
+if args.command == "analyze":
+    # generate parameters dict based on chain selection
+    dist1, dist2 = generate_distance_metrics_dict(chain = args.chain)
+    weight1, weight2 = generate_weights_dict(chain = args.chain)
+    tuning1, tuning2 = generate_metrics_tuning_params_dict(chain = args.chain)
 
-# link parameter dictionaries to object
-if args.chain == "alpha":
-    tcrdist_obj.metrics_a = dist1
-    tcrdist_obj.weights_a = weight1
-    tcrdist_obj.kargs_a = tuning1
-elif args.chain == "beta":
-    tcrdist_obj.metrics_b = dist1
-    tcrdist_obj.weights_b = weight1
-    tcrdist_obj.kargs_b = tuning1
-elif args.chain == "paired_ab":
-    tcrdist_obj.metics_a = dist1
-    tcrdist_obj.metrics_b = dist2
-    tcrdist_obj.weights_a = weight1
-    tcrdist_obj.weights_b = weight2
-    tcrdist_obj.kargs_a = tuning1
-    tcrdist_obj.kargs_b = tuning2
+    # create TCRdist object
+    tcrdist_obj = TCRrep(
+        cell_df=input_seqs_df,
+        organism=args.organism,
+        chains= ['alpha', 'beta'] if args.chain == 'paired_ab' else [args.chain],
+        db_file=args.db_file,
+        use_defaults=False,
+        compute_distances=False,
+        cpus = args.cores
+        )
 
-
-# Calculate distances using the linked parameter dictionaries
-# note distances are not afffected by the counts column in the input data frame
-tcrdist_obj.compute_distances()
-dill.dump(tcrdist_obj, open(f"{args.save_file}.dill", mode='wb')) # save tcrdist object with computed distances and parameter dictionaries attached
-
-if args.chain == "alpha":
-    print("Extract radii distances for alpha chain only", flush = True)
-    distance_matrix = tcrdist_obj.pw_alpha
-elif args.chain == "beta":
-    print("Extract radii distances for beta chain only", flush = True)
-    distance_matrix = tcrdist_obj.pw_beta
-elif args.chain == "paired_ab":
-    print("Extract radii distances for alpha + beta chains calculated together", flush = True)
-    distance_matrix = tcrdist_obj.pw_alpha + tcrdist_obj.pw_beta # this is how TCRdist handles running together; add the two distances together
+    # link parameter dictionaries to object
+    if args.chain == "alpha":
+        tcrdist_obj.metrics_a = dist1
+        tcrdist_obj.weights_a = weight1
+        tcrdist_obj.kargs_a = tuning1
+    elif args.chain == "beta":
+        tcrdist_obj.metrics_b = dist1
+        tcrdist_obj.weights_b = weight1
+        tcrdist_obj.kargs_b = tuning1
+    elif args.chain == "paired_ab":
+        tcrdist_obj.metics_a = dist1
+        tcrdist_obj.metrics_b = dist2
+        tcrdist_obj.weights_a = weight1
+        tcrdist_obj.weights_b = weight2
+        tcrdist_obj.kargs_a = tuning1
+        tcrdist_obj.kargs_b = tuning2
 
 
-# generate summary statistics to help make informed decision on radii to use
-all_subjects = tcrdist_obj.clone_df["subject"].to_numpy() # generate the total unique sample names
-summary_stats_df = summarize_neighborhoods_based_on_radii(distance_mtx = distance_matrix, radii = args.test_radii, all_subjects = all_subjects, save_prefix = args.save_file)
+    # Calculate distances using the linked parameter dictionaries
+    # note distances are not afffected by the counts column in the input data frame
+    tcrdist_obj.compute_distances()
+    dill.dump(tcrdist_obj, open(f"{args.save_file}.dill", mode='wb')) # save tcrdist object with computed distances and parameter dictionaries attached
+
+    if args.chain == "alpha":
+        print("Extract radii distances for alpha chain only", flush = True)
+        distance_matrix = tcrdist_obj.pw_alpha
+    elif args.chain == "beta":
+        print("Extract radii distances for beta chain only", flush = True)
+        distance_matrix = tcrdist_obj.pw_beta
+    elif args.chain == "paired_ab":
+        print("Extract radii distances for alpha + beta chains calculated together", flush = True)
+        distance_matrix = tcrdist_obj.pw_alpha + tcrdist_obj.pw_beta # this is how TCRdist handles running together; add the two distances together
+
+    if args.hierarchical:
+        # generate summary statistics to help make informed decision on radii to use
+        all_subjects = tcrdist_obj.clone_df["subject"].to_numpy() # generate the total unique sample names
+        summary_stats_df = summarize_neighborhoods_based_on_radii(distance_mtx = distance_matrix, radii = args.test_radii, all_subjects = all_subjects, save_prefix = args.save_file)
+
+        # differntial comparison based on fixed neighbors radii
+        differential_neighbors(clones_df = tcrdist_obj.clone_df, distance_mtx = distance_matrix, radii = args.test_radii, test_method = args.test_method, save_prefix = args.save_file)
+
+    if args.diff_neighbors:
+        # differential comparison based on hierarchical clustering
+        hierarchical_clustering(clones_df = tcrdist_obj.clone_df, distance_mtx = distance_matrix, test_method = args.test_method, save_prefix = args.save_file)
+
+    # save generated clones df
+    tcrdist_obj.clone_df.to_csv(f"{args.save_file}_tcrdist_clones_output.csv", index = False)
+
+if args.command == "summarize":
+    tcrdist_obj = dill.load(open(args.tcrdist_obj, mode='rb')) # example of how to load it in; saving this code for use later
+    motif_analysis(clones_df = tcrdist_obj.clone_df, chain = args.chain, res_detailed = args.inputCSV, clusters_to_analyze = args.cluster_ids, analysis_type = args.type)
 
 
-# differntial comparison based on fixed neighbors radii
-differential_neighbors(clones_df = tcrdist_obj.clone_df, distance_mtx = distance_matrix, radii = args.test_radii, test_method = args.test_method, save_prefix = args.save_file)
-
-# differential comparison based on hierarchical clustering
-hierarchical_clustering(clones_df = tcrdist_obj.clone_df, distance_mtx = distance_matrix, test_method = args.test_method, save_prefix = args.save_file)
-
-
-# save generated clones df
-tcrdist_obj.clone_df.to_csv(f"{args.save_file}_tcrdist_clones_output.csv", index = False)
 
 #tcrdist_obj = dill.load(open("yourfile.dill", mode='rb')) # example of how to load it in; saving this code for use later
