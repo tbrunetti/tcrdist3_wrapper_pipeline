@@ -78,3 +78,4 @@ python tcrdist3_wrapper.py summarize \
 ```
 
 Use `--type hierarchical` for hierarchical-clustering results or `--type diff_neighbors` for fixed-radius differential-neighbor results. The command creates motif HTML files and clonotype summary data for the selected IDs.
+
