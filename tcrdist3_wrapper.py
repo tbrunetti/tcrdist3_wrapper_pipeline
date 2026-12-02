@@ -448,7 +448,7 @@ charge = aa_grouping([
     color_group( "DE", "red", "Negative") ])
 
 '''
-def motif_analysis(clones_df:pandas.DataFrame, res_detailed:pandas.DataFrame, chain:str, clusters_to_analyze:list, analysis_type:str) -> None:
+def motif_analysis(tcrdist_obj:tcrdist.repertoire.TCRrep, clones_df:pandas.DataFrame, res_detailed:pandas.DataFrame, chain:str, clusters_to_analyze:list, analysis_type:str, centroid_calc:str) -> None:
 
     # function to generate summary statistics for the cluster/index of the logo plot
     # being generated
@@ -478,6 +478,21 @@ def motif_analysis(clones_df:pandas.DataFrame, res_detailed:pandas.DataFrame, ch
         print(clonotype_summary)
         return clonotype_summary
 
+    def find_centroid(tcrdist_obj:tcrdist.repertoire.TCRrep, chain:str, neighbor_index_list:list, centroid_calc:str) -> str:
+
+        if centroid_calc == "medoid":
+            distance_mtx = getattr(tcrdist_obj, f"pw_{'alpha' if chain == 'a' else 'beta'}") # extract the precalculated distance matris
+            # Extract distances among cluster members
+            cluster_distances = distance_mtx[np.ix_(ast.literal_eval(cluster["neighbors_i"]), ast.literal_eval(cluster["neighbors_i"]))]
+            # Find clonotype with minimum total distance
+            medoid_position = cluster_distances.sum(axis=1).argmin()
+            # Retrieve representative CDR3 sequence
+            centroid = clones_df.iloc[ast.literal_eval(cluster["neighbors_i"])[medoid_position]][f"cdr3_{chain}_aa"]
+
+        elif centroid_method == "mode":
+            centroid = cluster_df["cdr3_{chain}_aa"].value_counts().index[0] # pick the first occurence of the highest frequency
+
+        return centroid
 
     # read in csv file as pandas df
     res_detailed = pandas.read_csv(res_detailed)
@@ -493,21 +508,27 @@ def motif_analysis(clones_df:pandas.DataFrame, res_detailed:pandas.DataFrame, ch
         if analysis_type == "hierarchical":
             cluster = res_detailed.loc[res_detailed["cid"] == clust_id].iloc[0] # .iloc[0] squash it down
             html_components = [f"<h1>Hierarchical Cluster -- dynamic radii: cid {clust_id}</h1>"] # html title
-            html_file = pathlib.Path(f"hierarchical_cluster_cid_{clust_id}_motifs.html") # html file name
+            html_file = pathlib.Path(f"hierarchical_cluster_cid_{clust_id}_{centroid_calc}_raw_motifs.html") # html file name
+            cluster_df = clones_df.iloc[ast.literal_eval(cluster["neighbors_i"])] # get all linked nieghbors; neighbors are a unique row in the clones_df (unique clonotype per subject)
+            centroid = find_centroid(tcrdist_obj = tcrdist_obj, chain = chain, neighbor_index_list = ast.literal_eval(cluster["neighbors_i"]), centroid_calc = centroid_calc)
         elif analysis_type == "diff_neighbors":
             cluster = res_detailed.loc[res_detailed["index"] == clust_id].iloc[0] # .iloc[0] squash it down
             html_components = [f"<h1>Differential Neighborhood -- fixed radii: index {clust_id}</h1>"] # html title
-            html_file = pathlib.Path(f"diff_neighbors_index_{clust_id}_motifs.html") # html file name
-
-        cluster_df = clones_df.iloc[ast.literal_eval(cluster["neighbors_i"])] # get all linked nieghbors; neighbors are a unique row in the clones_df (unique clonotype per subject)
+            html_file = pathlib.Path(f"diff_neighbors_index_{clust_id}_{centroid_calc}_raw_motifs.html") # html file name
+            cluster_df = clones_df.iloc[ast.literal_eval(cluster["neighbors"])] # get all linked nieghbors; neighbors are a unique row in the clones_df (unique clonotype per subject)
+            centroid = find_centroid(tcrdist_obj = tcrdist_obj, chain = chain, neighbor_index_list = ast.literal_eval(cluster["neighbors"]), centroid_calc = centroid_calc)
 
         #TODO: auto when to use alpha vs beta colname
         list_cdr3_seqs = cluster_df[f"cdr3_{chain}_aa"].to_list()
 
         # based on the sum of the minimum hamming distances between all pairwise CDR3 sequences in list_cdr3_seqs
-        centroid, *_ = get_centroid_seq(df = cluster_df)
-        assert len(centroid) == 1 # should confirm only a single centroid has been identified
-        motif, stats = compute_pal_motif(seqs = list_cdr3_seqs, centroid = centroid.iloc[0], refs = None)
+        #centroid, *_ = get_centroid_seq(df = cluster_df)
+        #print(centroid, flush = True)
+        #print(cluster_df)
+        #print(len(centroid))
+        #assert len(centroid) == 1 # should confirm only a single centroid has been identified
+        #motif, stats = compute_pal_motif(seqs = list_cdr3_seqs, centroid = centroid.iloc[0], refs = None)
+        motif, stats = compute_pal_motif(seqs = list_cdr3_seqs, centroid = centroid, refs = None)
 
         min_y = math.floor(np.min(motif)) - 0.25 # I did this so the concesnsus sequence at the bottom doesn't overlap with the logo and x-axis line
         max_y = math.ceil(np.max(motif))
@@ -556,6 +577,7 @@ motif_parser.add_argument("--chain", required = True, choices = ['alpha', 'beta'
 motif_parser.add_argument("--tcrdist_obj", required = True, type = pathlib.Path, help = "A dill file that has the saved results of the tcrdist object.")
 motif_parser.add_argument("--cluster_ids", required = True, type = int, nargs = "+", help = "a list of cid (hierarchical) or index (diff neighbors) that you want motif visuals and summary stats generated.")
 motif_parser.add_argument("--type", choices = ["hierarchical", "diff_neighbors"], required = True, help = "whether the input csv file is generated using the --hierarchical flag or the --diff_neighbors flag.")
+motif_parser.add_argument( "--centroid_method", choices=["mode", "medoid"], default="mode", help="Method for selecting the CDR3 motif alignment reference for centroid sequence.")
 
 args = parser.parse_args()
 
@@ -644,7 +666,7 @@ if args.command == "analyze":
 
 if args.command == "summarize":
     tcrdist_obj = dill.load(open(args.tcrdist_obj, mode='rb')) # example of how to load it in; saving this code for use later
-    motif_analysis(clones_df = tcrdist_obj.clone_df, chain = args.chain, res_detailed = args.inputCSV, clusters_to_analyze = args.cluster_ids, analysis_type = args.type)
+    motif_analysis(tcrdist_obj = tcrdist_obj, clones_df = tcrdist_obj.clone_df, chain = args.chain, res_detailed = args.inputCSV, clusters_to_analyze = args.cluster_ids, analysis_type = args.type, centroid_calc = args.centroid_method)
 
 
 
