@@ -489,8 +489,8 @@ def motif_analysis(tcrdist_obj:tcrdist.repertoire.TCRrep, clones_df:pandas.DataF
             # Retrieve representative CDR3 sequence
             centroid = clones_df.iloc[ast.literal_eval(cluster["neighbors_i"])[medoid_position]][f"cdr3_{chain}_aa"]
 
-        elif centroid_method == "mode":
-            centroid = cluster_df["cdr3_{chain}_aa"].value_counts().index[0] # pick the first occurence of the highest frequency
+        elif centroid_calc == "mode":
+            centroid = cluster_df[f"cdr3_{chain}_aa"].value_counts().index[0] # pick the first occurence of the highest frequency
 
         return centroid
 
